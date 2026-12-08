@@ -88,5 +88,30 @@ describe("prBody", () => {
     expect(minimal).not.toContain("undefined");
     expect(minimal).not.toContain("## Storage");
     expect(minimal).not.toContain("Cron Triggers");
+    expect(minimal).not.toContain("Vercel Function");
+    expect(minimal).not.toContain("Routing Middleware");
+  });
+
+  it("says which Vercel Functions and middleware moved into the Worker", () => {
+    const base = {
+      projectName: "x",
+      productionBranch: "main",
+      summary: "Set the site up as static assets.",
+      hasSecrets: false,
+      hasCrons: false,
+      skippedEnv: [],
+      manual: [],
+      features: [],
+      storage: [],
+      warnings: [],
+    };
+    const several = prBody({ ...base, functions: ["/api/hello", "/api/users/[id]"], middleware: "middleware.ts" });
+    expect(several).toContain(
+      "- Moved 2 Vercel Functions in `api/` into the Worker (`/api/hello`, `/api/users/[id]`). `switchyard-entry.ts` routes requests to them, with `switchyard-runtime.ts`.",
+    );
+    expect(several).toContain("- Moved the Routing Middleware in `middleware.ts` into the Worker, where it runs before each request.");
+    expect(prBody({ ...base, functions: ["/api/hello"] })).toContain(
+      "- Moved the Vercel Function in `api/` into the Worker (`/api/hello`). `switchyard-entry.ts` routes requests to it,",
+    );
   });
 });

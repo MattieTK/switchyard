@@ -19,6 +19,8 @@ export interface GitHubClient {
   getRepo(owner: string, repo: string): Promise<GitHubRepo>;
   getFile(owner: string, repo: string, path: string, ref: string): Promise<string | null>;
   listDir(owner: string, repo: string, path: string, ref: string): Promise<string[] | null>;
+  // Every file under a folder, as paths from that folder, or null when there's no such folder.
+  listFiles(owner: string, repo: string, path: string, ref: string): Promise<string[] | null>;
   findOpenPr(owner: string, repo: string, branch: string): Promise<PullRequest | null>;
   createPr(owner: string, repo: string, p: { title: string; head: string; base: string; body: string }): Promise<PullRequest>;
   commentOnPr(owner: string, repo: string, number: number, body: string): Promise<void>;
@@ -77,6 +79,14 @@ export function createGitHubClient(o: { fetch: FetchFn; token: () => Promise<str
         { query: { ref }, allow404: true },
       );
       return Array.isArray(r) ? r.map((e) => e.name) : null;
+    },
+    async listFiles(owner, repo, path, ref) {
+      // A tree can be named as <ref>:<path>, which saves walking down from the root.
+      const r = await http.request<{ tree?: { path: string; type: string }[] } | null>(
+        `${repoPath(owner, repo)}/git/trees/${encodePath(ref)}:${encodePath(path)}`,
+        { query: { recursive: 1 }, allow404: true },
+      );
+      return Array.isArray(r?.tree) ? r.tree.filter((e) => e.type === "blob").map((e) => e.path) : null;
     },
     async findOpenPr(owner, repo, branch) {
       const prs = await http.request<{ html_url: string; number: number }[]>(`${repoPath(owner, repo)}/pulls`, {

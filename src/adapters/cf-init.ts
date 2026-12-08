@@ -67,10 +67,12 @@ function cfInitAdapter(spec: CfInitAdapterSpec): Adapter {
     serverRuntime: spec.serverRuntime,
     prSummary: spec.prSummary,
     reservedBindings: ["ASSETS"],
+    // A Worker that only serves the built app has room for Switchyard's own entry.
+    ...(spec.serverRuntime ? {} : { workerEntry: () => true }),
     matches: spec.matches,
     ...(spec.planFiles ? { planFiles: spec.planFiles } : {}),
     planWarnings(packageJson, files, project) {
-      return [...(spec.planWarnings?.(packageJson, files) ?? []), ...vercelFunctionWarnings(project?.projectFiles ?? [])];
+      return [...(spec.planWarnings?.(packageJson, files) ?? []), ...vercelFunctionWarnings(project)];
     },
     planBlockers(packageJson) {
       const blockers: string[] = [];

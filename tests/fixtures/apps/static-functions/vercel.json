@@ -1,0 +1,34 @@
+{
+  "outputDirectory": "build",
+  "crons": [
+    {
+      "path": "/api/cron",
+      "schedule": "0 5 * * *"
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/shop/(.*)",
+      "destination": "/api/express"
+    },
+    {
+      "source": "/u/:id",
+      "destination": "/api/users/:id"
+    },
+    {
+      "source": "/company",
+      "destination": "/about"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        {
+          "key": "Access-Control-Allow-Origin",
+          "value": "*"
+        }
+      ]
+    }
+  ]
+}

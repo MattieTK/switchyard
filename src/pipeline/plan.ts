@@ -15,6 +15,7 @@ import {
   pnpmSwitchOffer,
 } from "../translate/package-manager.ts";
 import { detectStorage, type StorageFinding } from "../translate/storage.ts";
+import { movesServerCode, planServerCode, type ServerCodePlan } from "../translate/vercel-functions.ts";
 import { translateVercelJson, type VercelJsonTranslation, vercelJsonBuildSettings } from "../translate/vercel-json.ts";
 
 export interface DomainPlan {
@@ -57,6 +58,9 @@ export interface MigrationPlan {
   nextCache: NextCachePreset;
   env: EnvPlan;
   vercelJson: VercelJsonTranslation;
+  // The Vercel Functions and Routing Middleware Switchyard moves into a Worker entry, or null
+  // when the project has none or the converter has no room for the entry. Older job files lack it.
+  serverCode?: ServerCodePlan | null;
   storage: StorageFinding[];
   features: FeatureFinding[];
   domains: DomainPlan[];
@@ -127,6 +131,7 @@ export async function buildPlan(d: PlanDeps, projectId: string): Promise<{ plan:
   // Files in the project's own folder, which the adapter's planFiles are looked up in.
   let projectFiles: string[] = [];
 
+  const inProject = (file: string) => (rootDirectory ? `${rootDirectory}/${file}` : file);
   const link = project.link;
   if (!link?.org || !link.repo) {
     blockers.push("This project isn't linked to a Git repository on Vercel, so there is no code to convert.");
@@ -142,10 +147,9 @@ export async function buildPlan(d: PlanDeps, projectId: string): Promise<{ plan:
           `The production branch is called ${MIGRATION_BRANCH}, which Switchyard uses for its own changes. Rename the production branch first.`,
         );
       }
-      const at = (file: string) => (rootDirectory ? `${rootDirectory}/${file}` : file);
       const [pkgText, vercelJson, rootFiles, dirFiles] = await Promise.all([
-        d.github.getFile(info.ownerLogin, info.name, at("package.json"), productionBranch),
-        d.github.getFile(info.ownerLogin, info.name, at("vercel.json"), productionBranch),
+        d.github.getFile(info.ownerLogin, info.name, inProject("package.json"), productionBranch),
+        d.github.getFile(info.ownerLogin, info.name, inProject("vercel.json"), productionBranch),
         d.github.listDir(info.ownerLogin, info.name, "", productionBranch),
         rootDirectory ? d.github.listDir(info.ownerLogin, info.name, rootDirectory, productionBranch) : null,
       ]);
@@ -171,29 +175,45 @@ export async function buildPlan(d: PlanDeps, projectId: string): Promise<{ plan:
   const { adapter, support } = pickAdapter({ vercelFramework: settings.framework, packageJson: pkg });
   if (!adapter) blockers.push(support.reason ?? "This framework isn't supported yet.");
   if (pkgMissing && adapter?.requiresPackageJson !== false) blockers.push(pkgMissing);
+  // Where the converter's Worker runs none of the app's code, Switchyard can add an entry of
+  // its own, which runs the project's Vercel Functions and Routing Middleware.
+  const workerEntry = Boolean(adapter?.workerEntry?.(pkg));
+  let serverCode: ServerCodePlan | null = null;
+  if (repo && workerEntry) {
+    const apiFiles = projectFiles.includes("api")
+      ? await d.github.listFiles(repo.owner, repo.name, inProject("api"), repo.productionBranch)
+      : null;
+    serverCode = planServerCode(projectFiles, (apiFiles ?? []).map((f) => `api/${f}`));
+  }
   // A Worker that only serves static assets runs none of the app's code, so variables are only
-  // given to the build.
-  const serverRuntime = adapter?.serverRuntime ?? true;
+  // given to the build. Moved functions read theirs when they run.
+  const serverRuntime = (adapter?.serverRuntime ?? true) || movesServerCode(serverCode);
   const env = buildEnvPlan(envVars, adapter?.reservedBindings ?? [], { runtime: serverRuntime });
   const dependencies = allDependencies(pkg);
-  const planProject = { settings, projectFiles };
+  const planProject = { settings, projectFiles, movesServerCode: workerEntry };
 
   const workerName = sanitizeWorkerName(project.name);
   const planFiles: Record<string, string> = vercelJsonRaw === null ? {} : { "vercel.json": vercelJsonRaw };
   if (repo && adapter?.planFiles) {
     const { owner, name, productionBranch } = repo;
     for (const file of adapter.planFiles.filter((f) => projectFiles.includes(f) && !(f in planFiles))) {
-      const text = await d.github.getFile(owner, name, rootDirectory ? `${rootDirectory}/${file}` : file, productionBranch);
+      const text = await d.github.getFile(owner, name, inProject(file), productionBranch);
       if (text !== null) planFiles[file] = text;
     }
   }
   if (adapter && repo) blockers.push(...(adapter.planBlockers?.(pkg, planProject) ?? []));
-  const warnings: string[] = [...(adapter?.planWarnings?.(pkg, planFiles, planProject) ?? [])];
+  const warnings: string[] = [
+    ...(adapter?.planWarnings?.(pkg, planFiles, planProject) ?? []),
+    ...(serverCode?.skipped ?? []).map((s) => `${s.file} won't move to Cloudflare, because ${s.reason}.`),
+  ];
   const vercelJson = translateVercelJson(vercelJsonRaw, {
     nextjs: adapter?.id === "nextjs" || !adapter,
     buildSettings: adapter?.followsBuildSettings === true,
+    workerEntry,
   });
-  if (!serverRuntime && vercelJson.crons.length) {
+  // Cron jobs call a path, which only server code answers: the framework's, or a moved function.
+  const runsCrons = (adapter?.serverRuntime ?? true) || Boolean(serverCode?.functions.length);
+  if (!runsCrons && vercelJson.crons.length) {
     vercelJson.manual.push(
       ...vercelJson.crons.map(
         (c) =>
@@ -222,6 +242,7 @@ export async function buildPlan(d: PlanDeps, projectId: string): Promise<{ plan:
       nextCache: "kv",
       env: env.plan,
       vercelJson,
+      serverCode,
       storage: detectStorage({ envKeys: envVars.map((v) => v.key), dependencies }),
       features: detectVercelFeatures(dependencies),
       domains: planDomains(domains, zones),

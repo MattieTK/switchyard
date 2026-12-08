@@ -1,6 +1,6 @@
 import { parseModule } from "magicast";
 import { describe, expect, it } from "vitest";
-import { ConfigEditError, editCloudflareConfig } from "../../src/codegen/config-edit.ts";
+import { ConfigEditError, editCloudflareConfig, readNotFoundHandling } from "../../src/codegen/config-edit.ts";
 
 // Verbatim output of `vinext init --platform=cloudflare --cdn-cache=data-cache --data-cache=kv
 // --image-optimization=cloudflare-images` (vinext 1.1.0, probed 2026-10-14).
@@ -98,7 +98,7 @@ export default defineConfig({
       workerName: "app",
       secretKeys: [],
       crons: [],
-      entrypoint: "./switchyard-proxy-entry.ts",
+      entrypoint: "./switchyard-entry.ts",
       htmlHandling: "drop-trailing-slash",
       runWorkerFirst: ["/api/*"],
       assetsBinding: true,
@@ -106,7 +106,34 @@ export default defineConfig({
     expect(out).toContain('htmlHandling: "drop-trailing-slash"');
     expect(out).toContain('runWorkerFirst: ["/api/*"]');
     expect(out).toContain("ASSETS: bindings.assets()");
-    expect(out).toContain('entrypoint: "./switchyard-proxy-entry.ts"');
+    expect(out).toContain('entrypoint: "./switchyard-entry.ts"');
     expect(() => parseModule(out)).not.toThrow();
+  });
+
+  it("sends every path to the Worker first, and hands it the paths with no file", () => {
+    const src = `import { defineConfig } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    name: "app",
+    assets: { notFoundHandling: "single-page-application" },
+  },
+});
+`;
+    expect(readNotFoundHandling(src)).toBe("single-page-application");
+    const out = editCloudflareConfig(src, { workerName: "app", secretKeys: [], crons: [], runWorkerFirst: true, notFoundHandling: "none" });
+    expect(out).toContain("runWorkerFirst: true");
+    expect(readNotFoundHandling(out)).toBe("none");
+    expect(out).not.toContain("single-page-application");
+  });
+
+  it("reads not-found handling from quoted keys and defineWorker, and null when it's unset", () => {
+    expect(
+      readNotFoundHandling(
+        `import { defineConfig, defineWorker } from "cf/config";\nexport default defineConfig({ worker: defineWorker({ "name": "a", "assets": { "notFoundHandling": "404-page" } }) });\n`,
+      ),
+    ).toBe("404-page");
+    expect(readNotFoundHandling(`import { defineConfig } from "cf/config";\nexport default defineConfig({ worker: { name: "a" } });\n`)).toBeNull();
+    expect(readNotFoundHandling("not a config {")).toBeNull();
   });
 });

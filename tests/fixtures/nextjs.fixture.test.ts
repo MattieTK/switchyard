@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { cp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -41,9 +42,14 @@ describe("Next.js fixture", () => {
     const build = await run("pnpm", ["exec", "cf", "build"], { cwd: dir, env: { CI: "1" } });
     expect(build.code, `${lines.join("\n")}\n${build.output}`).toBe(0);
 
-    const built = JSON.parse(
-      await readFile(join(dir, ".cloudflare/output/v0/workers/default/worker.config.json"), "utf8"),
-    ) as { name: string; triggers: unknown[]; env: Record<string, unknown> };
+    // cf 1.0.0-rc.1 writes version 1 of the build output; earlier releases wrote version 0.
+    const outputRoot = join(dir, ".cloudflare/output");
+    const version = existsSync(join(outputRoot, "v1")) ? "v1" : "v0";
+    const built = JSON.parse(await readFile(join(outputRoot, version, "workers/default/worker.config.json"), "utf8")) as {
+      name: string;
+      triggers: unknown[];
+      env: Record<string, unknown>;
+    };
     expect(built.name).toBe("fixture-app");
     expect(built.triggers).toContainEqual({ type: "scheduled", schedule: "0 * * * *" });
     expect(built.env).toHaveProperty("API_KEY");

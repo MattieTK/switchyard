@@ -49,6 +49,22 @@ describe("createGitHubClient", () => {
     expect(calls[0]?.url).toBe("https://api.github.com/repos/o/r/contents/?ref=main");
   });
 
+  it("lists every file under a folder, and returns null when there's no such folder", async () => {
+    const { c, calls } = client([
+      json({
+        tree: [
+          { path: "hello.ts", type: "blob" },
+          { path: "users", type: "tree" },
+          { path: "users/[id].ts", type: "blob" },
+        ],
+      }),
+      json({ message: "Not Found" }, 404),
+    ]);
+    expect(await c.listFiles("o", "r", "apps/web/api", "release/v2")).toEqual(["hello.ts", "users/[id].ts"]);
+    expect(calls[0]?.url).toBe("https://api.github.com/repos/o/r/git/trees/release/v2:apps/web/api?recursive=1");
+    expect(await c.listFiles("o", "r", "api", "main")).toBeNull();
+  });
+
   it("finds an open PR from the migration branch, or creates one", async () => {
     const { c, calls } = client([
       json([]),

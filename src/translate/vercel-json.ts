@@ -1,3 +1,5 @@
+import { compilePath } from "../codegen/server-runtime.ts";
+
 export interface CronJob {
   path: string;
   schedule: string;
@@ -25,12 +27,23 @@ export interface ProxyRewrite {
   wildcard: boolean;
 }
 
+// A rewrite the generated Worker entry applies when no file or function has the path, in
+// vercel.json's own syntax.
+export interface RewriteRule {
+  source: string;
+  destination: string;
+}
+
 export interface VercelJsonTranslation {
   crons: CronJob[];
   manual: string[];
   redirects?: RedirectRule[];
   headers?: HeaderRule[];
   proxyRewrites?: ProxyRewrite[];
+  rewrites?: RewriteRule[];
+  // Header rules in vercel.json's own syntax, which the Worker entry adds to the responses it
+  // makes. `headers` holds the same rules for static files, in _headers syntax.
+  workerHeaders?: HeaderRule[];
   htmlHandling?: HtmlHandling;
 }
 
@@ -77,6 +90,9 @@ export interface VercelJsonOptions {
   nextjs: boolean;
   // Whether the converter follows the build settings vercel.json can override, as static sites do.
   buildSettings?: boolean;
+  // Whether Switchyard can put a Worker entry of its own in front of the static assets, which
+  // is what applies rewrites.
+  workerEntry?: boolean;
 }
 
 // Settings vercel.json can set, which Vercel uses over the project's own.
@@ -241,6 +257,27 @@ function translateProxyRewrite(rule: unknown): ProxyRewrite | null {
   return null;
 }
 
+// A rewrite the Worker entry's runtime can apply: no conditions, a source it can compile, and
+// a destination on the site or on another one.
+function translateRewrite(rule: unknown): RewriteRule | null {
+  if (typeof rule !== "object" || rule === null) return null;
+  const { source, destination, has, missing } = rule as Record<string, unknown>;
+  if (has !== undefined || missing !== undefined) return null;
+  if (typeof source !== "string" || typeof destination !== "string" || /\s/.test(destination)) return null;
+  const onSite = destination.startsWith("/") && !destination.startsWith("//");
+  if (!onSite && !/^https?:\/\/[^/\s]+/.test(destination)) return null;
+  return compilePath(source) ? { source, destination } : null;
+}
+
+// A header rule as the Worker entry applies it, or null when it has conditions or a source
+// the runtime can't compile.
+function translateWorkerHeaderRule(rule: unknown): HeaderRule | null {
+  const translated = translateHeaderRule(rule);
+  const source = (rule as { source?: unknown } | null)?.source;
+  if (!translated || typeof source !== "string" || !compilePath(source)) return null;
+  return { source, headers: translated.headers };
+}
+
 export function formatRedirectsFile(rules: readonly RedirectRule[]): string {
   return `${rules.map((r) => `${r.source} ${r.destination} ${r.status}`).join("\n")}\n`;
 }
@@ -327,6 +364,8 @@ export function translateVercelJson(raw: string | null, options: VercelJsonOptio
   const redirects: RedirectRule[] = [];
   const headers: HeaderRule[] = [];
   const proxyRewrites: ProxyRewrite[] = [];
+  const rewrites: RewriteRule[] = [];
+  const workerHeaders: HeaderRule[] = [];
   let htmlHandling: HtmlHandling | undefined;
 
   if (!options.nextjs) {
@@ -368,6 +407,8 @@ export function translateVercelJson(raw: string | null, options: VercelJsonOptio
         const translated = translateHeaderRule(r);
         if (translated) headers.push(translated);
         else skipped++;
+        const forWorker = options.workerEntry ? translateWorkerHeaderRule(r) : null;
+        if (forWorker) workerHeaders.push(forWorker);
       }
       if (skipped) {
         manual.push(
@@ -380,13 +421,17 @@ export function translateVercelJson(raw: string | null, options: VercelJsonOptio
       let skipped = 0;
       for (const r of value) {
         if (isSpaFallback(r)) continue;
-        const proxy = translateProxyRewrite(r);
+        const proxy = options.workerEntry ? translateProxyRewrite(r) : null;
+        const rewrite = options.workerEntry && !proxy ? translateRewrite(r) : null;
         if (proxy) proxyRewrites.push(proxy);
+        else if (rewrite) rewrites.push(rewrite);
         else skipped++;
       }
       if (skipped) {
         manual.push(
-          `${plural(skipped, "rewrite", "rewrites")} in vercel.json – recreate ${skipped === 1 ? "it" : "them"} in the app, since Workers static assets don't rewrite internal paths.`,
+          options.workerEntry
+            ? `${plural(skipped, "rewrite", "rewrites")} in vercel.json couldn't be converted automatically (for example, rules with \`has\` or \`missing\` conditions) – recreate ${skipped === 1 ? "it" : "them"} manually.`
+            : `${plural(skipped, "rewrite", "rewrites")} in vercel.json – recreate ${skipped === 1 ? "it" : "them"} in the app, since Workers static assets don't rewrite paths.`,
         );
       }
       continue;
@@ -417,6 +462,8 @@ export function translateVercelJson(raw: string | null, options: VercelJsonOptio
     ...(redirects.length ? { redirects } : {}),
     ...(headers.length ? { headers } : {}),
     ...(proxyRewrites.length ? { proxyRewrites } : {}),
+    ...(rewrites.length ? { rewrites } : {}),
+    ...(workerHeaders.length ? { workerHeaders } : {}),
     ...(htmlHandling ? { htmlHandling } : {}),
   };
 }

@@ -10,6 +10,7 @@ import {
   staticBuildScript,
   staticCloudflareConfig,
   staticOutputDirectory,
+  stageStaticScript,
 } from "../../src/adapters/static.ts";
 import type { ProjectSettings } from "../../src/adapters/types.ts";
 import { fakeRunner } from "../helpers/fake-runner.ts";
@@ -53,6 +54,11 @@ describe("static site helpers", () => {
     expect(staticBuildScript(null, STAGE_DIR, { stage: true })).toBe(
       `node ${STAGE_SCRIPT} && cf deploy ${STAGE_DIR} --dry-run`,
     );
+  });
+
+  it("ends the build with cf build when the site gets a Worker entry", () => {
+    expect(staticBuildScript("npm run build", "build", { workerEntry: true })).toBe("npm run build && cf build");
+    expect(staticBuildScript(null, STAGE_DIR, { stage: true, workerEntry: true })).toBe(`node ${STAGE_SCRIPT} && cf build`);
   });
 
   it("writes a config for single-page apps and for sites with 404 pages", () => {
@@ -152,6 +158,66 @@ describe("staticAdapter", () => {
     const manifest = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as { scripts: Record<string, string> };
     expect(manifest.scripts["build:cloudflare"]).toBe(`node ${STAGE_SCRIPT} && cf deploy ${STAGE_DIR} --dry-run`);
     expect(await readFile(join(dir, ".gitignore"), "utf8")).toContain(`${STAGE_DIR}/`);
+  });
+
+  it("builds with Wrangler when the site gets a Worker entry, since cf won't package a folder then", async () => {
+    await writeFile(join(dir, "package.json"), JSON.stringify({ name: "shop", scripts: { build: "react-scripts build" } }));
+    const { run, calls } = fakeRunner();
+    const result = await staticAdapter.convert({
+      dir,
+      workerName: "shop",
+      settings: settings({ framework: "create-react-app" }),
+      pm: "npm",
+      run,
+      log: () => {},
+      options: { nextCache: "kv" },
+      workerEntry: true,
+    });
+    expect(calls.map((c) => [c.cmd, ...c.args])).toEqual([["npm", "install", "-D", "cf@1.0.0-rc.1", "wrangler@4.171.1"]]);
+    const manifest = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(manifest.scripts["build:cloudflare"]).toBe("npm run build && cf build");
+    expect(await readFile(join(dir, "wrangler.config.ts"), "utf8")).toContain('assetsDirectory: "build"');
+    // The build still leaves its output in .cloudflare/output, which the deploy uploads as it is.
+    expect(result.deployDirectory).toBe("build");
+    const ignored = await readFile(join(dir, ".gitignore"), "utf8");
+    expect(ignored).toContain("build/");
+    expect(ignored).toContain(".wrangler/");
+    expect(result.warnings).toContainEqual(expect.stringContaining("cf builds the entry with Wrangler"));
+  });
+
+  it("has room for a Worker entry unless cf would build the site with a framework it finds", () => {
+    expect(staticAdapter.workerEntry?.(null)).toBe(true);
+    expect(staticAdapter.workerEntry?.({ dependencies: { "react-scripts": "5" } })).toBe(true);
+    expect(staticAdapter.workerEntry?.({ devDependencies: { vite: "^5.4.0" } })).toBe(false);
+  });
+
+  it("keeps function and middleware source, and Switchyard's own files, out of a staged site", async () => {
+    await writeFile(join(dir, "package.json"), "{}");
+    await writeFile(join(dir, "index.html"), "<h1>root</h1>");
+    await writeFile(join(dir, "middleware.ts"), "export default () => {};");
+    await writeFile(join(dir, "switchyard-entry.ts"), "");
+    await writeFile(join(dir, "wrangler.config.ts"), "");
+    await mkdir(join(dir, "api", "users"), { recursive: true });
+    await writeFile(join(dir, "api", "users", "[id].ts"), "export default () => {};");
+    await writeFile(join(dir, "api", "hello.js"), "module.exports = () => {};");
+    await writeFile(join(dir, "api", "schema.json"), "{}");
+    await mkdir(join(dir, "docs", "api"), { recursive: true });
+    await writeFile(join(dir, "docs", "api", "client.js"), "// part of the site");
+    await writeFile(join(dir, STAGE_SCRIPT), stageStaticScript());
+
+    const { spawnSync } = await import("node:child_process");
+    expect(spawnSync(process.execPath, [STAGE_SCRIPT], { cwd: dir }).status).toBe(0);
+
+    const staged = (file: string) => existsSync(join(dir, STAGE_DIR, file));
+    expect(staged("index.html")).toBe(true);
+    expect(staged("api/schema.json")).toBe(true);
+    expect(staged("docs/api/client.js")).toBe(true);
+    expect(staged("api/hello.js")).toBe(false);
+    expect(staged("api/users/[id].ts")).toBe(false);
+    expect(staged("middleware.ts")).toBe(false);
+    expect(staged("switchyard-entry.ts")).toBe(false);
+    expect(staged("wrangler.config.ts")).toBe(false);
+    expect(staged("package.json")).toBe(false);
   });
 
   it("treats a site with a catch-all rewrite in vercel.json as a single-page app", async () => {

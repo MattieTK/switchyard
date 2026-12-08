@@ -3,11 +3,17 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { NO_PROJECT_SETTINGS } from "../../adapters/types.ts";
 import { gitAuthEnv } from "../../auth/github.ts";
-import { editCloudflareConfig } from "../../codegen/config-edit.ts";
+import { editCloudflareConfig, type NotFoundHandling, readNotFoundHandling } from "../../codegen/config-edit.ts";
 import { CRON_ENTRY_FILE, cronEntrySource } from "../../codegen/cron-entry.ts";
 import { addGitignoreEntries } from "../../codegen/gitignore.ts";
 import { useNativeFetch } from "../../codegen/native-fetch.ts";
-import { PROXY_ENTRY_FILE, proxyEntrySource, proxyRunWorkerFirst } from "../../codegen/proxy-entry.ts";
+import {
+  proxyRunWorkerFirst,
+  SERVER_ENTRY_FILE,
+  SERVER_RUNTIME_FILE,
+  serverEntrySource,
+  serverRuntimeSource,
+} from "../../codegen/server-entry.ts";
 import {
   allowBuildsIn,
   approveBuilds,
@@ -32,6 +38,7 @@ import {
   type PackageManager,
   runScriptCommand,
 } from "../../translate/package-manager.ts";
+import type { ServerCodePlan } from "../../translate/vercel-functions.ts";
 import { formatHeadersFile, formatRedirectsFile, mergeAssetRules } from "../../translate/vercel-json.ts";
 import type { Step, StepContext } from "../types.ts";
 import { repairWithAI, repairWarning } from "../ai-repair.ts";
@@ -272,8 +279,14 @@ export const convertStep: Step = {
     const yarnWarning = plan.packageManager === "yarn" ? await pinYarn1(dir, repoDir) : null;
     const lockWarning = await removeOtherLockfiles(dir, plan.packageManager);
     await ctx.deps.ensurePackageManager(plan.packageManager, dir, ctx.log);
+    const serverCode = serverCodeIn(dir, plan.serverCode);
+    const proxies = plan.vercelJson.proxyRewrites ?? [];
+    const rewrites = plan.vercelJson.rewrites ?? [];
+    // Functions, middleware and rewrites all run in a Worker entry Switchyard writes itself.
+    const wantsEntry = Boolean(serverCode.functions.length || serverCode.middleware || proxies.length || rewrites.length);
     const result = await adapter.convert({
       dir,
+      workerEntry: wantsEntry,
       workerName: plan.workerName,
       settings: plan.settings ?? NO_PROJECT_SETTINGS,
       pm: plan.packageManager,
@@ -291,6 +304,9 @@ export const convertStep: Step = {
       ...(yarnWarning ? [yarnWarning] : []),
       ...(lockWarning ? [lockWarning] : []),
       ...result.warnings,
+      ...serverCode.missing.map(
+        (file) => `${file} was in the plan but isn't in the repository any more, so Switchyard didn't move it. Build the plan again if that's unexpected.`,
+      ),
       ...(await replaceFetchPolyfills(ctx, dir)),
       ...(await updateToolchainFiles(
         dir,
@@ -306,27 +322,43 @@ export const convertStep: Step = {
     const source = await readFile(configPath, "utf8").catch(() => {
       throw new Error("The converter didn't create cloudflare.config.ts.");
     });
-    // Cron routes need the app's own Worker entry to call. The plan leaves crons out for
-    // Workers that only serve static assets, so this is only a safeguard.
-    const crons = result.baseEntrypoint ? plan.vercelJson.crons : [];
+    // Cron routes need server code to call: the app's own Worker entry, or a moved function.
+    // The plan leaves crons out for Workers with neither, so this is only a safeguard.
+    const ownEntry = !result.baseEntrypoint && wantsEntry;
+    const crons = result.baseEntrypoint || (ownEntry && serverCode.functions.length) ? plan.vercelJson.crons : [];
     if (plan.vercelJson.crons.length && !crons.length) {
       ctx.log("Warning: the converted app has no Worker entry for cron jobs to call, so they weren't moved.");
     }
     let entrypoint: string | undefined;
     let assetsBinding = false;
-    let runWorkerFirst: string[] | undefined;
+    let runWorkerFirst: string[] | true | undefined;
+    let notFoundHandling: NotFoundHandling | undefined;
+    const compatibilityFlags = [...(result.compatibilityFlags ?? [])];
     if (result.baseEntrypoint && crons.length) {
       await writeFile(join(dir, CRON_ENTRY_FILE), cronEntrySource(result.baseEntrypoint, crons));
       entrypoint = `./${CRON_ENTRY_FILE}`;
-    } else if (!result.baseEntrypoint && plan.vercelJson.proxyRewrites?.length) {
-      await writeFile(join(dir, PROXY_ENTRY_FILE), proxyEntrySource(plan.vercelJson.proxyRewrites));
-      entrypoint = `./${PROXY_ENTRY_FILE}`;
+    } else if (ownEntry) {
+      const { functions, middleware } = serverCode;
+      // A rewrite applies only when no file has the path, so with rewrites the assets pass
+      // every such path to the Worker, which then answers as the assets would have.
+      const spa = readNotFoundHandling(source) === "single-page-application";
+      const notFound = rewrites.length ? (spa ? "spa" : "404-page") : "assets";
+      if (rewrites.length) notFoundHandling = "none";
+      await writeFile(join(dir, SERVER_RUNTIME_FILE), serverRuntimeSource());
+      await writeFile(
+        join(dir, SERVER_ENTRY_FILE),
+        serverEntrySource({ functions, middleware, proxies, rewrites, headers: plan.vercelJson.workerHeaders ?? [], crons, notFound }),
+      );
+      entrypoint = `./${SERVER_ENTRY_FILE}`;
       assetsBinding = true;
-      runWorkerFirst = proxyRunWorkerFirst(plan.vercelJson.proxyRewrites);
-      const routes = plan.vercelJson.proxyRewrites.map((p) => `${p.prefix}${p.wildcard ? "/*" : ""} -> ${p.target}`).join(", ");
-      const note = `Switchyard generated ${PROXY_ENTRY_FILE} to keep external proxy rewrites from vercel.json (${routes}). Review it before merging.`;
-      warnings.push(note);
-      ctx.log(`Warning: ${note}`);
+      runWorkerFirst = middleware ? true : [...new Set([...(functions.length ? ["/api", "/api/*"] : []), ...proxyRunWorkerFirst(proxies)])];
+      // Functions and middleware read process.env and use Node.js modules.
+      if ((functions.length || middleware) && !compatibilityFlags.includes("nodejs_compat")) compatibilityFlags.push("nodejs_compat");
+      const notes = serverEntryNotes({ functions, middleware, proxies, rewriteCount: rewrites.length });
+      warnings.push(...notes);
+      for (const note of notes) ctx.log(`Warning: ${note}`);
+      if (functions.length) ctx.outputs.movedFunctions = JSON.stringify(functions.map((f) => f.route));
+      if (middleware) ctx.outputs.movedMiddleware = middleware;
     }
     const routingWarnings = await writeAssetRoutingFiles(dir, plan, Boolean(result.buildScript));
     for (const w of routingWarnings) {
@@ -340,9 +372,10 @@ export const convertStep: Step = {
         secretKeys: secretKeys(plan.env),
         crons,
         entrypoint,
-        ...(result.compatibilityFlags ? { compatibilityFlags: result.compatibilityFlags } : {}),
+        ...(compatibilityFlags.length ? { compatibilityFlags } : {}),
         ...(plan.vercelJson.htmlHandling ? { htmlHandling: plan.vercelJson.htmlHandling } : {}),
         ...(runWorkerFirst ? { runWorkerFirst } : {}),
+        ...(notFoundHandling ? { notFoundHandling } : {}),
         ...(assetsBinding ? { assetsBinding } : {}),
       }),
     );
@@ -372,6 +405,50 @@ export const convertStep: Step = {
     ctx.outputs.warnings = JSON.stringify(warnings);
   },
 };
+
+// The planned functions and middleware that are in the working copy, and the planned files
+// that aren't: the branch can have changed since the plan was built.
+function serverCodeIn(dir: string, plan: ServerCodePlan | null | undefined) {
+  const planned = plan?.functions ?? [];
+  const functions = planned.filter((f) => existsSync(join(dir, f.file)));
+  const middleware = plan?.middleware && existsSync(join(dir, plan.middleware)) ? plan.middleware : null;
+  const missing = [
+    ...planned.filter((f) => !functions.includes(f)).map((f) => f.file),
+    ...(plan?.middleware && !middleware ? [plan.middleware] : []),
+  ];
+  return { functions, middleware, missing };
+}
+
+// What the pull request says about the Worker entry Switchyard wrote, for the reviewer to check.
+function serverEntryNotes(o: {
+  functions: ServerCodePlan["functions"];
+  middleware: string | null;
+  proxies: readonly { prefix: string; target: string; wildcard: boolean }[];
+  rewriteCount: number;
+}): string[] {
+  const notes: string[] = [];
+  const count = o.functions.length;
+  if (count) {
+    notes.push(
+      `Switchyard moved ${count} Vercel Function${count === 1 ? "" : "s"} from api/ into the Worker (${o.functions.map((f) => f.route).join(", ")}). ${SERVER_ENTRY_FILE} sends each request to its function, and ${SERVER_RUNTIME_FILE} gives Node.js handlers the req and res helpers Vercel adds. ${count === 1 ? "It now runs" : "They now run"} on Workers rather than on Node.js, so try each one: code that reads or writes files, uses native modules, or keeps a database connection open between requests needs changing.`,
+    );
+  }
+  if (o.middleware) {
+    notes.push(
+      `${o.middleware} now runs in the Worker before every request its matcher names, as Routing Middleware did on Vercel. Every request, including those for static files, reaches the Worker first, and counts as a Worker request.`,
+    );
+  }
+  if (o.proxies.length) {
+    const routes = o.proxies.map((p) => `${p.prefix}${p.wildcard ? "/*" : ""} -> ${p.target}`).join(", ");
+    notes.push(`${SERVER_ENTRY_FILE} keeps the rewrites to other sites from vercel.json (${routes}). Review it before merging.`);
+  }
+  if (o.rewriteCount) {
+    notes.push(
+      `${SERVER_ENTRY_FILE} applies ${o.rewriteCount} rewrite${o.rewriteCount === 1 ? "" : "s"} from vercel.json when no file has the requested path, as Vercel does. Paths without a file now reach the Worker, which answers them as the static assets did before.`,
+    );
+  }
+  return notes;
+}
 
 // Writes Cloudflare Workers static assets `_redirects` and `_headers` files translated from
 // vercel.json into the project's public/ (or unbuilt static output) directory.

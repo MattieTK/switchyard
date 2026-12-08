@@ -10,11 +10,17 @@ export interface ConfigEdits {
   compatibilityFlags?: readonly string[];
   // Assets HTML handling translated from vercel.json (trailingSlash / cleanUrls).
   htmlHandling?: HtmlHandling;
-  // Paths that should hit the Worker before static assets (used for external proxy rewrites).
-  runWorkerFirst?: readonly string[];
-  // Ensures an ASSETS binding exists on worker.env (needed when adding a proxy entrypoint).
+  // Paths that reach the Worker before static assets, or true for every path, which Routing
+  // Middleware needs.
+  runWorkerFirst?: readonly string[] | true;
+  // How the assets answer a path with no file. "none" hands the path to the Worker, which
+  // applies rewrites before deciding.
+  notFoundHandling?: NotFoundHandling;
+  // Ensures an ASSETS binding exists on worker.env, which Switchyard's Worker entry serves files through.
   assetsBinding?: boolean;
 }
+
+export type NotFoundHandling = "single-page-application" | "404-page" | "none";
 
 export class ConfigEditError extends Error {
   constructor(message: string) {
@@ -48,10 +54,12 @@ export function editCloudflareConfig(source: string, edits: ConfigEdits): string
     }
   }
 
-  if (edits.htmlHandling || edits.runWorkerFirst?.length) {
+  const workerFirst = edits.runWorkerFirst === true || Boolean(edits.runWorkerFirst?.length);
+  if (edits.htmlHandling || edits.notFoundHandling || workerFirst) {
     if (!worker.assets) worker.assets = {};
     if (edits.htmlHandling) worker.assets.htmlHandling = edits.htmlHandling;
-    if (edits.runWorkerFirst?.length) worker.assets.runWorkerFirst = [...edits.runWorkerFirst];
+    if (edits.notFoundHandling) worker.assets.notFoundHandling = edits.notFoundHandling;
+    if (workerFirst) worker.assets.runWorkerFirst = edits.runWorkerFirst === true ? true : [...(edits.runWorkerFirst ?? [])];
   }
 
   if (edits.assetsBinding) {
@@ -77,6 +85,19 @@ export function editCloudflareConfig(source: string, edits: ConfigEdits): string
   }
 
   return generateCode(mod).code;
+}
+
+// How the config's assets answer a path with no file, or null when it doesn't say.
+export function readNotFoundHandling(source: string): NotFoundHandling | null {
+  try {
+    const exported = parseModule(source).exports.default;
+    const workerNode = exported?.$type === "function-call" ? exported.$args[0]?.worker : undefined;
+    const worker = workerNode?.$type === "function-call" ? workerNode.$args[0] : workerNode;
+    const value: unknown = worker?.assets?.notFoundHandling;
+    return value === "single-page-application" || value === "404-page" || value === "none" ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 const SHIM_COMMENT = [

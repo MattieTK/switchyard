@@ -1,0 +1,11 @@
+{
+  "name": "static-functions",
+  "private": true,
+  "scripts": {
+    "build": "node build.js"
+  },
+  "dependencies": {
+    "@vercel/functions": "3.12.2",
+    "express": "5.3.0"
+  }
+}

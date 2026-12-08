@@ -163,8 +163,11 @@ export const prStep: Step = {
             plan.vercelJson.redirects?.length ||
               plan.vercelJson.headers?.length ||
               plan.vercelJson.proxyRewrites?.length ||
+              plan.vercelJson.rewrites?.length ||
               plan.vercelJson.htmlHandling,
           ),
+          functions: JSON.parse(ctx.output("convert").movedFunctions ?? "[]") as string[],
+          ...(ctx.output("convert").movedMiddleware ? { middleware: ctx.output("convert").movedMiddleware } : {}),
           skippedEnv: plan.env.entries.flatMap((e) => (e.skipReason ? [{ key: e.key, reason: e.skipReason }] : [])),
           manual: plan.vercelJson.manual,
           features: plan.features,

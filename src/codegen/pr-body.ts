@@ -10,6 +10,9 @@ export interface PrBodyInput {
   workersDevUrl?: string;
   hasCrons: boolean;
   hasRouting?: boolean;
+  // Routes of the Vercel Functions moved into the Worker, and the Routing Middleware file.
+  functions?: readonly string[];
+  middleware?: string;
   skippedEnv: { key: string; reason: string }[];
   manual: string[];
   features: FeatureFinding[];
@@ -27,9 +30,15 @@ export function prBody(i: PrBodyInput): string {
           "- Declared the production environment variables as Worker secrets in `cloudflare.config.ts`. Their values were uploaded to Cloudflare and are not in this PR.",
         ]
       : []),
+    ...(i.functions?.length
+      ? [
+          `- Moved ${i.functions.length === 1 ? "the Vercel Function" : `${i.functions.length} Vercel Functions`} in \`api/\` into the Worker (${i.functions.map((r) => `\`${r}\``).join(", ")}). \`switchyard-entry.ts\` routes requests to ${i.functions.length === 1 ? "it" : "them"}, with \`switchyard-runtime.ts\`.`,
+        ]
+      : []),
+    ...(i.middleware ? [`- Moved the Routing Middleware in \`${i.middleware}\` into the Worker, where it runs before each request.`] : []),
     ...(i.hasCrons ? ["- Moved Vercel Cron Jobs to Cron Triggers, run by `switchyard-entry.ts`."] : []),
     ...(i.hasRouting
-      ? ["- Translated `vercel.json` routing rules (redirects, headers, trailing slashes, and/or external proxy rewrites) for Cloudflare Workers."]
+      ? ["- Translated `vercel.json` routing rules (redirects, headers, trailing slashes, and/or rewrites) for Cloudflare Workers."]
       : []),
   ];
   const checks = [

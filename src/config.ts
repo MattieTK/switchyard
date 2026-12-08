@@ -10,6 +10,11 @@ export const VINEXT_VERSION = "1.1.0";
 // apps (cf init) and deploys static sites (cf deploy <dir>). Kept as a development dependency.
 export const CF_VERSION = "1.0.0-rc.1";
 
+// Pinned Wrangler release, which cf builds with when a static site also gets a Worker entry.
+// Checked with cf 1.0.0-rc.1, whose `cf build` bundles the entry and the assets folder named
+// in wrangler.config.ts.
+export const WRANGLER_VERSION = "4.171.1";
+
 // Next.js release older apps are upgraded to before conversion, since vinext targets Next.js 16.
 // The same version of @next/codemod runs the upgrade.
 export const NEXT_UPGRADE_VERSION = "16.4.1";

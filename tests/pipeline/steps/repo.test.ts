@@ -159,12 +159,134 @@ describe("convertStep", () => {
     await convertStep.run(ctx);
     expect(await readFile(join(repoDir, "public", "_redirects"), "utf8")).toContain("/old /new 301");
     expect(await readFile(join(repoDir, "public", "_headers"), "utf8")).toContain("X-Frame-Options: DENY");
-    expect(await readFile(join(repoDir, "switchyard-proxy-entry.ts"), "utf8")).toContain("https://api.example.com");
+    const entry = await readFile(join(repoDir, "switchyard-entry.ts"), "utf8");
+    expect(entry).toContain("https://api.example.com");
+    // With no rewrite to apply before it, the assets' own single-page fallback stays in charge.
+    expect(entry).toContain('notFound: "assets"');
+    expect(entry).not.toContain("node:http");
+    expect(await readFile(join(repoDir, "switchyard-runtime.ts"), "utf8")).toContain("export function createApp(");
     const config = await readFile(join(repoDir, "cloudflare.config.ts"), "utf8");
     expect(config).toContain('htmlHandling: "drop-trailing-slash"');
     expect(config).toContain('runWorkerFirst: ["/api/*"]');
-    expect(config).toContain('entrypoint: "./switchyard-proxy-entry.ts"');
+    expect(config).toContain('notFoundHandling: "single-page-application"');
+    expect(config).toContain('entrypoint: "./switchyard-entry.ts"');
     expect(config).toContain("ASSETS: bindings.assets()");
+    expect(config).not.toContain("nodejs_compat");
+  });
+
+  // A converter whose Worker serves static assets only, which leaves room for Switchyard's entry.
+  const staticLike = (notFound: string, seen: unknown[] = []) =>
+    ({
+      convert: async (c: { dir: string; workerEntry?: boolean }) => {
+        seen.push(c.workerEntry);
+        await writeFile(
+          join(c.dir, "cloudflare.config.ts"),
+          `import { defineConfig } from "cf/config";\nexport default defineConfig({ worker: { name: "app", assets: { notFoundHandling: "${notFound}" } } });\n`,
+        );
+        return { warnings: [] };
+      },
+    }) as unknown as Adapter;
+
+  it("moves Vercel Functions and their crons into a Worker entry, and tells the converter one is coming", async () => {
+    const repoDir = await makeTempDir();
+    await mkdir(join(repoDir, "api", "users"), { recursive: true });
+    await writeFile(join(repoDir, "api", "cron.ts"), "export const GET = () => new Response('ok');");
+    await writeFile(join(repoDir, "api", "users", "[id].ts"), "export default (req, res) => res.json({});");
+    const seen: unknown[] = [];
+    const { ctx, logs } = makeContext({
+      plan: {
+        adapterId: "static",
+        vercelJson: {
+          crons: [{ path: "/api/cron", schedule: "0 * * * *" }],
+          manual: [],
+          workerHeaders: [{ source: "/api/(.*)", headers: [{ key: "Access-Control-Allow-Origin", value: "*" }] }],
+        },
+        serverCode: {
+          functions: [
+            { file: "api/cron.ts", route: "/api/cron" },
+            { file: "api/users/[id].ts", route: "/api/users/[id]" },
+            { file: "api/deleted.ts", route: "/api/deleted" },
+          ],
+          skipped: [],
+          middleware: null,
+        },
+      },
+      deps: { run: fakeRunner().run, adapter: () => staticLike("404-page", seen) },
+      outputs: { clone: { dir: repoDir } },
+    });
+    await convertStep.run(ctx);
+
+    expect(seen).toEqual([true]);
+    const entry = await readFile(join(repoDir, "switchyard-entry.ts"), "utf8");
+    expect(entry).toContain('import * as fn0 from "./api/cron.ts";');
+    expect(entry).toContain('{ route: "/api/users/[id]", module: fn1 }');
+    expect(entry).not.toContain("deleted");
+    expect(entry).toContain('"0 * * * *"');
+    expect(entry).toContain('"Access-Control-Allow-Origin"');
+    expect(entry).toContain('notFound: "assets"');
+    const config = await readFile(join(repoDir, "cloudflare.config.ts"), "utf8");
+    expect(config).toContain('entrypoint: "./switchyard-entry.ts"');
+    expect(config).toContain('runWorkerFirst: ["/api", "/api/*"]');
+    expect(config).toContain('notFoundHandling: "404-page"');
+    expect(config).toContain('compatibilityFlags: ["nodejs_compat"]');
+    expect(config).toContain('triggers.scheduled({ schedule: "0 * * * *" })');
+    expect(config).toContain("ASSETS: bindings.assets()");
+    expect(JSON.parse(ctx.outputs.movedFunctions ?? "[]")).toEqual(["/api/cron", "/api/users/[id]"]);
+    expect(ctx.outputs.movedMiddleware).toBeUndefined();
+    const warnings = JSON.parse(ctx.outputs.warnings ?? "[]") as string[];
+    expect(warnings).toContainEqual(expect.stringContaining("api/deleted.ts was in the plan but isn't in the repository any more"));
+    expect(warnings).toContainEqual(expect.stringContaining("Switchyard moved 2 Vercel Functions from api/ into the Worker (/api/cron, /api/users/[id])"));
+    expect(logs).toContainEqual(expect.stringContaining("Warning: Switchyard moved 2 Vercel Functions"));
+  });
+
+  it("runs middleware before every path, and answers unknown paths itself once rewrites come first", async () => {
+    const repoDir = await makeTempDir();
+    await writeFile(join(repoDir, "middleware.ts"), "export default () => undefined;");
+    const { ctx } = makeContext({
+      plan: {
+        adapterId: "static",
+        vercelJson: { crons: [], manual: [], rewrites: [{ source: "/u/:id", destination: "/api/users/:id" }] },
+        serverCode: { functions: [], skipped: [], middleware: "middleware.ts" },
+      },
+      deps: { run: fakeRunner().run, adapter: () => staticLike("single-page-application") },
+      outputs: { clone: { dir: repoDir } },
+    });
+    await convertStep.run(ctx);
+
+    const entry = await readFile(join(repoDir, "switchyard-entry.ts"), "utf8");
+    expect(entry).toContain('import * as middleware from "./middleware.ts";');
+    expect(entry).toContain('"destination": "/api/users/:id"');
+    // The site was a single-page app, so the Worker serves index.html where the assets did.
+    expect(entry).toContain('notFound: "spa"');
+    const config = await readFile(join(repoDir, "cloudflare.config.ts"), "utf8");
+    expect(config).toContain("runWorkerFirst: true");
+    expect(config).toContain('notFoundHandling: "none"');
+    expect(config).toContain('compatibilityFlags: ["nodejs_compat"]');
+    expect(ctx.outputs.movedMiddleware).toBe("middleware.ts");
+    expect(ctx.outputs.movedFunctions).toBeUndefined();
+  });
+
+  it("writes no entry of its own beside a framework's Worker, or for a project with nothing to run", async () => {
+    for (const adapter of [
+      staticLike("404-page"),
+      {
+        convert: async (c: { dir: string }) => {
+          await writeFile(join(c.dir, "cloudflare.config.ts"), VINEXT_CONFIG);
+          return { baseEntrypoint: "vinext/server/fetch-handler", warnings: [] };
+        },
+      } as unknown as Adapter,
+    ]) {
+      const repoDir = await makeTempDir();
+      const { ctx } = makeContext({
+        // A job saved before plans carried server code has none.
+        plan: { vercelJson: { crons: [], manual: [] } },
+        deps: { run: fakeRunner().run, adapter: () => adapter },
+        outputs: { clone: { dir: repoDir } },
+      });
+      await convertStep.run(ctx);
+      await expect(stat(join(repoDir, "switchyard-entry.ts"))).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(join(repoDir, "switchyard-runtime.ts"))).rejects.toMatchObject({ code: "ENOENT" });
+    }
   });
 
   it("passes the chosen upgrade options to the adapter, and defaults for older job files", async () => {

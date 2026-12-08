@@ -110,6 +110,16 @@ export function PlanReview({ projectId, next }: { projectId: string; next: strin
   }
 
   const needsInput = plan.env.entries.filter((e) => e.needsInput);
+  const functions = plan.serverCode?.functions ?? [];
+  const middleware = plan.serverCode?.middleware ?? null;
+  // Rewrites the Worker entry applies: within the site, and to other sites.
+  const rewrites = [
+    ...(plan.vercelJson.proxyRewrites ?? []).map((p) => ({
+      source: `${p.prefix}${p.wildcard ? "/*" : ""}`,
+      destination: `${p.target}${p.wildcard ? "/*" : ""}`,
+    })),
+    ...(plan.vercelJson.rewrites ?? []),
+  ];
   const unresolved = needsInput.filter((e) => !values[e.id] && !skip.includes(e.id));
   const canApprove = plan.blockers.length === 0 && unresolved.length === 0 && workerName.length > 0 && !busy;
 
@@ -360,7 +370,32 @@ export function PlanReview({ projectId, next }: { projectId: string; next: strin
           )}
         </Card>
 
-        {(plan.vercelJson.crons.length > 0 || plan.vercelJson.manual.length > 0) && (
+        {(functions.length > 0 || middleware) && (
+          <Card title="Vercel Functions and middleware">
+            <p>
+              These move into the Worker, in an entry file Switchyard writes. Variables set for production become Worker secrets,
+              so the code can read them when it runs.
+            </p>
+            <ul>
+              {middleware && (
+                <li>
+                  <code>{middleware}</code> runs before each request, as Routing Middleware did
+                </li>
+              )}
+              {functions.map((f) => (
+                <li key={f.file}>
+                  <code>{f.route}</code> from <code>{f.file}</code>
+                </li>
+              ))}
+            </ul>
+            <p className="note">
+              They'll run on Workers rather than on Node.js. Code that uses the file system, native modules or long-lived
+              database connections needs changing, and the pull request asks you to try each one.
+            </p>
+          </Card>
+        )}
+
+        {(plan.vercelJson.crons.length > 0 || rewrites.length > 0 || plan.vercelJson.manual.length > 0) && (
           <Card title={<code>vercel.json</code>}>
             {plan.vercelJson.crons.length > 0 && (
               <>
@@ -369,6 +404,18 @@ export function PlanReview({ projectId, next }: { projectId: string; next: strin
                   {plan.vercelJson.crons.map((c) => (
                     <li key={`${c.schedule} ${c.path}`}>
                       <code>{c.schedule}</code> → <code>{c.path}</code>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            {rewrites.length > 0 && (
+              <>
+                <p>These rewrites move into the Worker:</p>
+                <ul>
+                  {rewrites.map((r) => (
+                    <li key={`${r.source} ${r.destination}`}>
+                      <code>{r.source}</code> → <code>{r.destination}</code>
                     </li>
                   ))}
                 </ul>

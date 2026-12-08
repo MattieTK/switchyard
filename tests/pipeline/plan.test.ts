@@ -33,6 +33,7 @@ function deps(
     getRepo: async () => ({ id: 2, name: "shop", ownerId: 1, ownerLogin: "acme", defaultBranch: "main", private: true }),
     getFile: async (_o: string, _r: string, path: string) => files[path] ?? null,
     listDir: async (_o: string, _r: string, path: string) => (path === "" ? ["pnpm-lock.yaml", "apps"] : ["package.json"]),
+    listFiles: async () => null,
     ...over.github,
   } as unknown as GitHubClient;
   const cloudflare = {
@@ -176,7 +177,7 @@ describe("buildPlan", () => {
               : path === "vercel.json"
                 ? JSON.stringify({ crons: [{ path: "/api/cron", schedule: "0 * * * *" }], rewrites: [{ source: "/(.*)", destination: "/index.html" }] })
                 : null,
-          listDir: async () => ["package.json", "package-lock.json", "public", "src", "api"],
+          listDir: async () => ["package.json", "package-lock.json", "public", "src"],
         },
       }),
       "p",
@@ -185,15 +186,89 @@ describe("buildPlan", () => {
       adapterId: "static",
       adapterLabel: "Static site",
       blockers: [],
+      serverCode: null,
       settings: { framework: "create-react-app", buildCommand: null, outputDirectory: null },
     });
     expect(plan.env.entries.find((e) => e.key === "API_KEY")?.destinations).toEqual(["production-build"]);
     expect(plan.vercelJson.crons).toEqual([]);
     expect(plan.vercelJson.manual).toEqual([expect.stringContaining("The cron job calling /api/cron")]);
     expect(plan.warnings).toEqual([
-      expect.stringContaining("api/ folder holds Vercel Functions"),
       expect.stringContaining("Switchyard will serve build/ as static assets, after building the site as Vercel did. Paths without a file serve index.html"),
     ]);
+  });
+
+  // A static site or Vite app with an api/ folder, as the plan reads it from GitHub.
+  const withServerCode = (packageJson: object, framework: string, vercelJson: object = {}) =>
+    deps({
+      project: { ...project, framework, rootDirectory: "apps/web", outputDirectory: null, buildCommand: null },
+      github: {
+        getFile: async (_o: string, _r: string, path: string) =>
+          path === "apps/web/package.json" ? JSON.stringify(packageJson) : path === "apps/web/vercel.json" ? JSON.stringify(vercelJson) : null,
+        listDir: async (_o: string, _r: string, path: string) =>
+          path === "" ? ["package-lock.json", "apps"] : ["package.json", "public", "api", "middleware.ts"],
+        listFiles: async (_o: string, _r: string, path: string) =>
+          path === "apps/web/api" ? ["cron.ts", "users/[id].ts", "_lib/db.ts", "report.py"] : null,
+      },
+    });
+
+  it("plans to move a static site's Vercel Functions and middleware, with their variables and crons", async () => {
+    const { plan } = await buildPlan(
+      withServerCode({ scripts: { build: "react-scripts build" }, dependencies: { "react-scripts": "5" } }, "create-react-app", {
+        crons: [{ path: "/api/cron", schedule: "0 * * * *" }],
+        rewrites: [
+          { source: "/u/:id", destination: "/api/users/:id" },
+          { source: "/(.*)", destination: "/index.html" },
+        ],
+      }),
+      "p",
+    );
+    expect(plan.blockers).toEqual([]);
+    expect(plan.serverCode).toEqual({
+      functions: [
+        { file: "api/cron.ts", route: "/api/cron" },
+        { file: "api/users/[id].ts", route: "/api/users/[id]" },
+      ],
+      skipped: [{ file: "api/report.py", reason: "it runs on Vercel's Python runtime, and Workers run JavaScript" }],
+      middleware: "middleware.ts",
+    });
+    // The functions read their variables when they run, so they become Worker secrets too.
+    expect(plan.env.entries.find((e) => e.key === "API_KEY")?.destinations).toEqual(["production-build", "runtime-secret"]);
+    expect(plan.vercelJson.crons).toEqual([{ path: "/api/cron", schedule: "0 * * * *" }]);
+    expect(plan.vercelJson.rewrites).toEqual([{ source: "/u/:id", destination: "/api/users/:id" }]);
+    expect(plan.vercelJson.manual).toEqual([]);
+    expect(plan.warnings).toEqual([
+      expect.stringContaining("Switchyard will serve build/ as static assets"),
+      "api/report.py won't move to Cloudflare, because it runs on Vercel's Python runtime, and Workers run JavaScript.",
+    ]);
+  });
+
+  it("moves a Vite app's functions too", async () => {
+    const { plan } = await buildPlan(withServerCode({ devDependencies: { vite: "^7.0.0" } }, "vite"), "p");
+    expect(plan.adapterId).toBe("vite");
+    expect(plan.serverCode?.functions.map((f) => f.route)).toEqual(["/api/cron", "/api/users/[id]"]);
+    expect(plan.warnings.join(" ")).not.toContain("doesn't move yet");
+  });
+
+  it("leaves server code behind, and says so, where the converter has no room for a Worker entry", async () => {
+    // React Router runs its own server, and cf builds a static site that lists Vite with Vite.
+    for (const [packageJson, framework] of [
+      [{ devDependencies: { "@react-router/dev": "^7.0.0", vite: "^7.0.0" } }, "react-router"],
+      [{ devDependencies: { vite: "^5.4.0" } }, "vite"],
+    ] as const) {
+      const { plan } = await buildPlan(
+        withServerCode(packageJson, framework, { rewrites: [{ source: "/u/:id", destination: "/api/users/:id" }] }),
+        "p",
+      );
+      expect(plan.serverCode).toBeNull();
+      expect(plan.vercelJson.rewrites).toBeUndefined();
+      expect(plan.vercelJson.manual).toEqual([expect.stringContaining("1 rewrite in vercel.json – recreate it in the app")]);
+      expect(plan.warnings).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("api/ folder holds Vercel Functions"),
+          expect.stringContaining("middleware.ts is Vercel Routing Middleware"),
+        ]),
+      );
+    }
   });
 
   it("follows the build settings vercel.json overrides, as Vercel does", async () => {

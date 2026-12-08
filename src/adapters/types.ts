@@ -38,6 +38,10 @@ export interface ConvertContext {
   run: CommandRunner;
   log: (line: string) => void;
   options: AdapterOptions;
+  // Whether Switchyard will add a Worker entry of its own after the conversion, to run the
+  // project's Vercel Functions, middleware or rewrites. The converter then has to leave the
+  // project buildable with a Worker entry, not as static assets alone.
+  workerEntry?: boolean;
 }
 
 export interface ConvertResult {
@@ -63,6 +67,9 @@ export interface PlanProject {
   settings: ProjectSettings;
   // File and folder names in the project's own folder.
   projectFiles: readonly string[];
+  // Whether Switchyard moves the project's Vercel Functions and Routing Middleware into a
+  // Worker entry, so the plan needn't warn that they stay behind.
+  movesServerCode?: boolean;
 }
 
 export interface Adapter {
@@ -80,6 +87,9 @@ export interface Adapter {
   followsBuildSettings?: boolean;
   // Binding names the converter creates, which env vars must not reuse.
   reservedBindings: readonly string[];
+  // Whether Switchyard can add a Worker entry of its own in front of this project's static
+  // assets. Only converters whose Worker runs none of the app's code have room for one.
+  workerEntry?(packageJson: PackageJson | null): boolean;
   matches(input: DetectInput): boolean;
   // Support for a matching project, when it depends on more than the adapter.
   supportFor?(input: DetectInput): Support;

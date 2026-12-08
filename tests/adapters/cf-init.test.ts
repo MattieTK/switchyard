@@ -135,6 +135,15 @@ export default {
     ]);
   });
 
+  it("has room for Switchyard's Worker entry only where the Worker runs none of the app's code", () => {
+    expect(viteAdapter.workerEntry?.({})).toBe(true);
+    expect(reactRouterAdapter.workerEntry).toBeUndefined();
+    // The plan then lists what moves, so the adapter doesn't warn that it stays behind.
+    const project = { settings: { framework: "vite", buildCommand: null, outputDirectory: null }, projectFiles: ["api", "middleware.ts"] };
+    expect(viteAdapter.planWarnings?.({}, {}, { ...project, movesServerCode: true })).toEqual([]);
+    expect(viteAdapter.planWarnings?.({}, {}, project)).toHaveLength(2);
+  });
+
   it("blocks apps where cf would find a second framework", () => {
     const project = { settings: { framework: "vite", buildCommand: null, outputDirectory: null }, projectFiles: [] };
     expect(viteAdapter.planBlockers?.({ devDependencies: { vite: "7" } }, project)).toEqual([]);

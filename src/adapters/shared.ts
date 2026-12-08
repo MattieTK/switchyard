@@ -6,7 +6,7 @@ import { preapproveYarnPackages, quarantinedPackages } from "../codegen/toolchai
 import { CommandError, type RunResult } from "../exec.ts";
 import { allDependencies, type PackageJson, parsePackageJson } from "../translate/package-json.ts";
 import { runScriptCommand } from "../translate/package-manager.ts";
-import type { ConvertContext } from "./types.ts";
+import type { ConvertContext, PlanProject } from "./types.ts";
 
 export async function readPackageJson(dir: string): Promise<PackageJson | null> {
   try {
@@ -144,8 +144,11 @@ export function declaredMajor(packageJson: PackageJson | null, name: string): nu
 }
 
 // Vercel runs files in api/ as Vercel Functions and middleware.ts as Routing Middleware
-// next to any framework. Workers run neither, so the plan says so.
-export function vercelFunctionWarnings(projectFiles: readonly string[]): string[] {
+// next to any framework. Where Switchyard doesn't move them into a Worker entry, the plan
+// says they stay behind.
+export function vercelFunctionWarnings(project: PlanProject | undefined): string[] {
+  if (project?.movesServerCode) return [];
+  const projectFiles = project?.projectFiles ?? [];
   const warnings: string[] = [];
   if (projectFiles.includes("api")) {
     warnings.push(

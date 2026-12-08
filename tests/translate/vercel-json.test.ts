@@ -111,7 +111,7 @@ describe("translateVercelJson", () => {
   });
 
   describe("for apps Next.js doesn't serve", () => {
-    const assets = { nextjs: false };
+    const assets = { nextjs: false, workerEntry: true };
 
     it("translates redirects, headers, trailingSlash, cleanUrls, and external proxy rewrites automatically", () => {
       const t = translateVercelJson(
@@ -147,10 +147,55 @@ describe("translateVercelJson", () => {
         { source: "/assets/*", headers: [{ key: "Cache-Control", value: "public, max-age=31536000" }] },
       ]);
       expect(t.proxyRewrites).toEqual([{ prefix: "/api", target: "https://api.example.com/v1", wildcard: true }]);
-      expect(t.manual).toEqual([
-        expect.stringContaining("1 redirect in vercel.json couldn't be converted"),
-        expect.stringContaining("1 rewrite in vercel.json – recreate it in the app"),
+      expect(t.rewrites).toEqual([{ source: "/internal", destination: "/other" }]);
+      // The Worker entry gets the header rules in vercel.json's own syntax.
+      expect(t.workerHeaders).toEqual([
+        { source: "/(.*)", headers: [{ key: "X-Frame-Options", value: "DENY" }] },
+        { source: "/assets/:path*", headers: [{ key: "Cache-Control", value: "public, max-age=31536000" }] },
       ]);
+      expect(t.manual).toEqual([expect.stringContaining("1 redirect in vercel.json couldn't be converted")]);
+    });
+
+    it("keeps rewrites the Worker entry can apply, and reports the ones it can't", () => {
+      const t = translateVercelJson(
+        JSON.stringify({
+          rewrites: [
+            { source: "/api/(.*)", destination: "/api/index" },
+            { source: "/users/:id(\\d+)", destination: "/api/user?id=:id" },
+            { source: "/blog/:slug", destination: "https://cms.example.com/posts/:slug" },
+            { source: "/beta", destination: "/new", has: [{ type: "cookie", key: "beta" }] },
+            { source: "/files/*", destination: "/api/files" },
+            { source: "/go", destination: "//evil.example" },
+            { source: "/ftp", destination: "ftp://example.com" },
+          ],
+        }),
+        assets,
+      );
+      expect(t.rewrites).toEqual([
+        { source: "/api/(.*)", destination: "/api/index" },
+        { source: "/users/:id(\\d+)", destination: "/api/user?id=:id" },
+        { source: "/blog/:slug", destination: "https://cms.example.com/posts/:slug" },
+      ]);
+      expect(t.manual).toEqual([expect.stringContaining("4 rewrites in vercel.json couldn't be converted automatically")]);
+    });
+
+    it("leaves every rewrite to be moved by hand where there's no room for a Worker entry", () => {
+      const t = translateVercelJson(
+        JSON.stringify({
+          rewrites: [
+            { source: "/(.*)", destination: "/index.html" },
+            { source: "/api/:path*", destination: "https://api.example.com/:path*" },
+            { source: "/internal", destination: "/other" },
+          ],
+          headers: [{ source: "/(.*)", headers: [{ key: "X-Frame-Options", value: "DENY" }] }],
+        }),
+        { nextjs: false },
+      );
+      expect(t.proxyRewrites).toBeUndefined();
+      expect(t.rewrites).toBeUndefined();
+      expect(t.workerHeaders).toBeUndefined();
+      expect(t.headers).toHaveLength(1);
+      expect(t.manual).toEqual([expect.stringContaining("2 rewrites in vercel.json – recreate them in the app")]);
     });
 
     it("maps trailingSlash: true and cleanUrls: false to htmlHandling", () => {
